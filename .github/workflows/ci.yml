@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  ORT_VERSION: "1.32.0"
+  AURA_INCLUDE: ${{ github.workspace }}/aura-headers/include
+
+jobs:
+  test:
+    name: onnx runtime + aura test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: g++-14 and ONNX Runtime ${{ env.ORT_VERSION }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-14
+          curl -fsSL -o ort.tgz -L \
+            "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz"
+          tar -xzf ort.tgz
+          sudo cp -a "onnxruntime-linux-x64-${ORT_VERSION}/include/." /usr/local/include/
+          sudo cp -a "onnxruntime-linux-x64-${ORT_VERSION}/lib/." /usr/local/lib/
+          sudo ldconfig
+      - name: install aura (nightly, built from main)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: aura_ext headers
+        run: |
+          mkdir -p "$AURA_INCLUDE" "$AURA_INCLUDE/../lib"
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/include/aura_ext.h \
+            -o "$AURA_INCLUDE/aura_ext.h"
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/lib/aura_value_abi.h \
+            -o "$AURA_INCLUDE/../lib/aura_value_abi.h"
+      - name: build extension and aura test
+        env:
+          ORT_PREFIX: /usr/local
+          CXX: g++-14
+        run: |
+          native/build.sh
+          aura test

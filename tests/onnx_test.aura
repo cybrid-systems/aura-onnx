@@ -1,0 +1,222 @@
+; 零下载：夹具 tests/fixtures/mini.onnx、scale.onnx、vocab.txt。
+(require "std/list" all:)
+(require "aura-onnx/lib/onnx" all:)
+
+(define fails 0)
+(define (check name ok)
+  (display (if ok "ok   " "FAIL "))
+  (display name)
+  (newline)
+  (unless ok (set! fails (+ fails 1))))
+
+(define (approx a b) (< (abs (- a b)) 0.0001))
+(define (vec-eq a b)
+  (and (= (vector-length a) (vector-length b))
+       (let loop ((i 0))
+         (or (>= i (vector-length a))
+             (and (= (vector-ref a i) (vector-ref b i)) (loop (+ i 1)))))))
+(define (vec-approx a b)
+  (and (= (vector-length a) (vector-length b))
+       (let loop ((i 0))
+         (or (>= i (vector-length a))
+             (and (approx (vector-ref a i) (vector-ref b i)) (loop (+ i 1)))))))
+(define (dot a b)
+  (let loop ((i 0) (s 0.0))
+    (if (>= i (vector-length a)) s
+        (loop (+ i 1) (+ s (* (vector-ref a i) (vector-ref b i)))))))
+(define (l2 v) (sqrt (dot v v)))
+(define (zeros n)
+  (let ((v (make-vector n 0))) v))
+(define (find-name rows name)
+  (let loop ((xs rows))
+    (cond ((null? xs) #f)
+          ((string=? (hash-ref (car xs) "name") name) (car xs))
+          (else (loop (cdr xs))))))
+(define (caught? thunk needle)
+  (try (begin (thunk) #f)
+       (catch (e)
+         (let ((s (if (string? e) e
+                      (try (begin (display e) "")
+                           (catch (x) (if (string? x) x ""))))))
+           (and (string? s) (>= (string-find s needle) 0))))))
+
+(define mini "tests/fixtures/mini.onnx")
+(define scale "tests/fixtures/scale.onnx")
+(define vocab-path "tests/fixtures/vocab.txt")
+
+; ── WordPiece：中文、英文、标点、OOV、截断、##、大小写 ──────────────
+(define vocab (onnx:load-vocab vocab-path))
+
+(define (ids text n) (hash-ref (onnx:encode vocab text n) "input_ids"))
+(define (mask text n) (hash-ref (onnx:encode vocab text n) "attention_mask"))
+(define (types text n) (hash-ref (onnx:encode vocab text n) "token_type_ids"))
+
+(check "中文单字 [CLS] 你 好 [SEP] 再补 [PAD]"
+       (vec-eq (ids "你好" 8) (vector 2 16 17 3 0 0 0 0)))
+(check "中文 attention 只覆盖真实 token"
+       (vec-eq (mask "你好" 8) (vector 1 1 1 1 0 0 0 0)))
+(check "单句 token_type_ids 全 0"
+       (vec-eq (types "你好" 8) (zeros 8)))
+(check "英文小写 + ASCII 标点 + CJK"
+       (vec-eq (ids "Hello, 世界!" 12) (vector 2 13 6 18 19 5 3 0 0 0 0 0)))
+(check "全大写折成 hello"
+       (vec-eq (ids "HELLO" 6) (vector 2 13 3 0 0 0)))
+(check "## 子词 hello + ##ing"
+       (vec-eq (ids "helloing" 8) (vector 2 13 15 3 0 0 0 0)))
+(check "英文 OOV 整词 [UNK]"
+       (vec-eq (ids "zzz" 6) (vector 2 1 3 0 0 0)))
+(check "中文 OOV 单字 [UNK]"
+       (vec-eq (ids "啊" 6) (vector 2 1 3 0 0 0)))
+(check "未登录标点单独成词并记为 [UNK]"
+       (vec-eq (ids "hello;world" 8) (vector 2 13 1 14 3 0 0 0)))
+(check "中文标点 ， 单独成词"
+       (vec-eq (ids "你好，世界" 10) (vector 2 16 17 9 18 19 3 0 0 0)))
+(check "max_length 5 截掉 界，保留 [CLS]/[SEP]"
+       (vec-eq (ids "你好世界" 5) (vector 2 16 17 18 3)))
+(check "空文本只有 [CLS] [SEP]"
+       (vec-eq (ids "" 4) (vector 2 3 0 0)))
+(check "max_length < 2 被拒绝"
+       (caught? (lambda () (onnx:encode vocab "你好" 1)) "max_length"))
+(check "词表路径不存在"
+       (caught? (lambda () (onnx:load-vocab "tests/fixtures/no-such-vocab.txt")) "找不到"))
+(check "不是词表的文件会拒绝"
+       (caught? (lambda () (onnx:load-vocab scale)) "词表"))
+(check "重复关闭词表"
+       (and (onnx:close-vocab vocab) (onnx:close-vocab vocab)))
+(check "已关闭的词表不能再编码"
+       (caught? (lambda () (onnx:encode vocab "你好" 8)) "已关闭"))
+
+; ── 会话：load / inputs / outputs / run / close ─────────────────────
+(define before (onnx:live-sessions))
+(define sess (onnx:load mini (list (cons "intra_threads" 1)
+                                   (cons "inter_threads" 1)
+                                   (cons "graph_opt" "basic"))))
+(check "load 后会话计数 +1" (= (onnx:live-sessions) (+ before 1)))
+
+(define ins (onnx:inputs sess))
+(define outs (onnx:outputs sess))
+(define in-ids (find-name ins "input_ids"))
+(define in-mask (find-name ins "attention_mask"))
+(define out-h (find-name outs "hidden"))
+(check "inputs 含 input_ids / attention_mask"
+       (and in-ids in-mask
+            (string=? (hash-ref in-ids "dtype") "i64")
+            (string=? (hash-ref in-mask "dtype") "i64")
+            (= (vector-length (hash-ref in-ids "shape")) 2)
+            (= (vector-length (hash-ref in-mask "shape")) 2)))
+(check "outputs 是 float32 hidden，秩 3"
+       (and out-h
+            (string=? (hash-ref out-h "dtype") "f32")
+            (= (vector-length (hash-ref out-h "shape")) 3)))
+
+(define ids (vector 2 16 17 3))
+(define amask (vector 1 1 1 1))
+(define ran (onnx:run sess
+              (list (hash "name" "input_ids" "dtype" "i64" "shape" (vector 1 4) "data" ids)
+                    (list "attention_mask" "int64" (vector 1 4) amask))))
+(define hidden (car ran))
+(check "run 返回 hidden"
+       (and (= (length ran) 1) (string=? (hash-ref hidden "name") "hidden")))
+(check "run 形状 #(1 4 4)"
+       (vec-eq (hash-ref hidden "shape") (vector 1 4 4)))
+(check "run 的隐藏态与夹具公式一致"
+       (vec-approx (hash-ref hidden "data")
+                   (vector 2.0 0.0 2.0 0.0
+                           3.0 0.0 1.0 0.0
+                           3.0 0.0 1.0 0.0
+                           2.0 0.0 1.0 0.0)))
+
+(define scaled (onnx:load scale (hash "graph_opt" "all" "intra_threads" 2)))
+(define y (car (onnx:run scaled
+                 (list (hash "name" "x" "dtype" "f32" "shape" (vector 3)
+                             "data" (vector 1.5 2.5 -1.0))))))
+(check "float32 输入被真实执行（乘 2）"
+       (vec-approx (hash-ref y "data") (vector 3.0 5.0 -2.0)))
+(onnx:close scaled)
+
+(check "缺少文件" (caught? (lambda () (onnx:load "tests/fixtures/missing.onnx")) "找不到"))
+(check "未知选项" (caught? (lambda () (onnx:load mini (hash "nope" 1))) "未知选项"))
+(check "非法 graph_opt" (caught? (lambda () (onnx:load mini (hash "graph_opt" "nope"))) "graph_opt"))
+(check "负的线程数" (caught? (lambda () (onnx:load mini (hash "intra_threads" -1))) "不能为负"))
+(check "没有输入" (caught? (lambda () (onnx:run sess '())) "没有输入"))
+(check "形状与数据长度不一致"
+       (caught? (lambda () (onnx:run sess
+                            (list (hash "name" "input_ids" "dtype" "i64"
+                                        "shape" (vector 1 2) "data" (vector 1 2 3)))))
+                "形状"))
+(check "不支持的 dtype"
+       (caught? (lambda () (onnx:run sess
+                            (list (hash "name" "input_ids" "dtype" "f64"
+                                        "shape" (vector 1) "data" (vector 1)))))
+                "不支持的数据类型"))
+(check "句柄不是会话" (caught? (lambda () (onnx:close 1)) "句柄无效"))
+(check "第一次关闭" (onnx:close sess))
+(check "重复关闭" (onnx:close sess))
+(check "关闭后计数回到起点" (= (onnx:live-sessions) before))
+(check "已关闭的会话不能再跑"
+       (caught? (lambda () (onnx:run sess
+                            (list (hash "name" "input_ids" "dtype" "i64"
+                                        "shape" (vector 1 4) "data" ids))))
+                "已关闭"))
+
+; ── 句向量：cls / mean、归一化、批次、相似度 ────────────────────────
+(define cls (onnx:make-embedder
+             (hash "model" mini "vocab" vocab-path "max_length" 16 "pooling" "cls")))
+(define mean (onnx:make-embedder
+              (hash "model" mini "vocab" vocab-path "max_length" 16
+                    "pooling" "mean" "normalize" #t "intra_threads" 1)))
+(define raw (onnx:make-embedder
+             (hash "model" mini "vocab" vocab-path "max_length" 16
+                   "pooling" "cls" "normalize" #f "graph_opt" "extended")))
+
+(define zh (onnx:embed cls "你好"))
+(define zh2 (onnx:embed cls "智能客服"))
+(define en (onnx:embed cls "hello world"))
+(check "cls 归一化后 L2 为 1" (approx (l2 zh) 1.0))
+(check "cls(你好) 方向"
+       (vec-approx zh (vector 0.707106781 0.0 0.707106781 0.0)))
+(check "未归一化的 cls 是 [2,0,2,0]"
+       (vec-approx (onnx:embed raw "你好") (vector 2.0 0.0 2.0 0.0)))
+(check "未归一化的 L2 不是 1" (approx (l2 (onnx:embed raw "你好")) 2.828427))
+(define mean-zh (onnx:embed mean "你好"))
+(check "mean(你好) 与 cls 不同" (not (vec-approx mean-zh zh)))
+(check "mean(你好) 方向"
+       (vec-approx mean-zh (vector 0.894427191 0.0 0.447213596 0.0)))
+(check "mean 归一化后 L2 为 1" (approx (l2 mean-zh) 1.0))
+(check "中文比英文更接近另一句中文" (> (dot zh zh2) (dot zh en)))
+(define mean-zh2 (onnx:embed mean "智能客服"))
+(define mean-en (onnx:embed mean "hello world"))
+(check "mean pooling 同样满足相似度排序" (> (dot mean-zh mean-zh2) (dot mean-zh mean-en)))
+
+(define batch (onnx:embed-batch cls (list "你好" "hello world")))
+(check "embed-batch 两条且与单条一致"
+       (and (= (length batch) 2)
+            (vec-approx (car batch) zh)
+            (vec-approx (cadr batch) en)))
+(check "空批次是空列表" (null? (onnx:embed-batch cls '())))
+
+(check "嵌入器缺少 model" (caught? (lambda () (onnx:make-embedder (hash "vocab" vocab-path))) "model"))
+(check "非法 pooling" (caught? (lambda () (onnx:make-embedder
+                                         (hash "model" mini "vocab" vocab-path "pooling" "max")))
+                              "pooling"))
+(check "embed 拒绝非字符串" (caught? (lambda () (onnx:embed cls 1)) "文本"))
+(check "关闭嵌入器" (onnx:close-embedder cls))
+(check "重复关闭嵌入器" (onnx:close-embedder cls))
+(check "已关闭的嵌入器不能 embed"
+       (caught? (lambda () (onnx:embed cls "你好")) "已关闭"))
+(onnx:close-embedder mean)
+(onnx:close-embedder raw)
+
+; 句柄不再被引用后，gc-heap 应跑掉 finalizer，会话计数回到加载前。
+(define (abandon)
+  (let ((s (onnx:load mini)))
+    (set! s #f)
+    #t))
+(define live-before (onnx:live-sessions))
+(abandon)
+(gc-heap)
+(check "GC 回收未关闭的会话" (= (onnx:live-sessions) live-before))
+
+(if (= fails 0)
+    (begin (display "ALL PASSED") (newline))
+    (begin (display "FAILED ") (display fails) (newline) (error "tests failed")))

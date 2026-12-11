@@ -1,0 +1,14 @@
+; 用随包的微型夹具跑一条向量。真实的 bge-small-zh-v1.5 见 README。
+;   aura run --grant ffi
+(require "aura-onnx/lib/onnx" all:)
+
+(define emb
+  (onnx:make-embedder
+    (hash "model" "tests/fixtures/mini.onnx"
+          "vocab" "tests/fixtures/vocab.txt"
+          "max_length" 16
+          "pooling" "cls")))
+(define v (onnx:embed emb "你好"))
+(onnx:close-embedder emb)
+(display v)
+(newline)

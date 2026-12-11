@@ -1,0 +1,21 @@
+name = "aura-onnx"
+entry = "main.aura"
+preset = "dev"
+
+[package]
+name = "aura-onnx"
+version = "0.1.0"
+aura = ">=0.3.9"
+license = "Apache-2.0"
+capabilities = ["ffi"]
+exports = ["aura-onnx/lib/onnx"]
+
+# 动态链接 libonnxruntime（native/build.sh）。应用须在自己的 aura.toml 写
+# [allow-native] aura-onnx = true。下面这一行只让本仓库的 aura test / aura run
+# 能加载自己的原生部分。
+[native]
+abi = 1
+targets = ["linux-x86_64-gnu", "linux-arm64-gnu"]
+
+[allow-native]
+aura-onnx = true
