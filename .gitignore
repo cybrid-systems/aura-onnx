@@ -1,0 +1,14 @@
+/out/
+/vendor/
+/.aura/
+*.so
+*.dylib
+*.a
+*.o
+*.bin
+*~
+.DS_Store
+/dist/
+aura.lock.local
+aura-headers/
+__pycache__/

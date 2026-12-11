@@ -1,0 +1,55 @@
+ok   中文单字 [CLS] 你 好 [SEP] 再补 [PAD]
+ok   中文 attention 只覆盖真实 token
+ok   单句 token_type_ids 全 0
+ok   英文小写 + ASCII 标点 + CJK
+ok   全大写折成 hello
+ok   ## 子词 hello + ##ing
+ok   英文 OOV 整词 [UNK]
+ok   中文 OOV 单字 [UNK]
+ok   未登录标点单独成词并记为 [UNK]
+ok   中文标点 ， 单独成词
+ok   max_length 5 截掉 界，保留 [CLS]/[SEP]
+ok   空文本只有 [CLS] [SEP]
+ok   max_length < 2 被拒绝
+ok   词表路径不存在
+ok   不是词表的文件会拒绝
+ok   重复关闭词表
+ok   已关闭的词表不能再编码
+ok   load 后会话计数 +1
+ok   inputs 含 input_ids / attention_mask
+ok   outputs 是 float32 hidden，秩 3
+ok   run 返回 hidden
+ok   run 形状 #(1 4 4)
+ok   run 的隐藏态与夹具公式一致
+ok   float32 输入被真实执行（乘 2）
+ok   缺少文件
+ok   未知选项
+ok   非法 graph_opt
+ok   负的线程数
+ok   没有输入
+ok   形状与数据长度不一致
+ok   不支持的 dtype
+ok   句柄不是会话
+ok   第一次关闭
+ok   重复关闭
+ok   关闭后计数回到起点
+ok   已关闭的会话不能再跑
+ok   cls 归一化后 L2 为 1
+ok   cls(你好) 方向
+ok   未归一化的 cls 是 [2,0,2,0]
+ok   未归一化的 L2 不是 1
+ok   mean(你好) 与 cls 不同
+ok   mean(你好) 方向
+ok   mean 归一化后 L2 为 1
+ok   中文比英文更接近另一句中文
+ok   mean pooling 同样满足相似度排序
+ok   embed-batch 两条且与单条一致
+ok   空批次是空列表
+ok   嵌入器缺少 model
+ok   非法 pooling
+ok   embed 拒绝非字符串
+ok   关闭嵌入器
+ok   重复关闭嵌入器
+ok   已关闭的嵌入器不能 embed
+ok   GC 回收未关闭的会话
+ALL PASSED

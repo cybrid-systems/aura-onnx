@@ -1,0 +1,353 @@
+; aura-onnx/lib/onnx — ONNX Runtime 会话、WordPiece 与句向量。
+;
+;   (require "aura-onnx/lib/onnx" all:)
+;
+; 原生库默认是 native/libaura_onnx_ext.so，也可用 AURA_ONNX_EXT 覆盖。
+; 加载需要 ffi，并且应用 aura.toml 里有 [allow-native] aura-onnx = true。
+;
+; 会话
+;   (onnx:load path [opts])     opts：哈希表或关联列表
+;                               intra_threads、inter_threads、
+;                               graph_opt = "disable"|"basic"|"extended"|"all"
+;   (onnx:close sess)           释放会话；再关一次也成功
+;   (onnx:inputs sess)          ((name dtype shape) ...) 的哈希表列表
+;   (onnx:outputs sess)
+;   (onnx:run sess feeds)       feeds 是列表，每项为哈希表
+;                               name / dtype（"i64"|"f32"）/ shape / data
+;                               data 可以是整数或浮点向量，也可以是已经按
+;                               小端排好的字节串。返回
+;                               ((name . ...) (dtype . "f32") (shape . ...) (data . 向量))
+;
+; 分词（BERT / bge-small-zh-v1.5 的 vocab.txt）
+;   (onnx:load-vocab path)
+;   (onnx:encode vocab text max-length)
+;       → 哈希表 input_ids、attention_mask、token_type_ids
+;         含 [CLS]/[SEP]，按 max-length 截断并用 [PAD] 补齐
+;   (onnx:close-vocab vocab)
+;
+; 句向量（可直接作为 aura-pg 的 vector 参数）
+;   (onnx:make-embedder opts)   model、vocab 必填；max_length 默认 512，
+;                               pooling 默认 "cls"（另支持 "mean"），
+;                               normalize 默认 #t，另可带会话线程选项
+;   (onnx:embed emb text)       → 浮点向量
+;   (onnx:embed-batch emb texts)
+;   (onnx:close-embedder emb)
+;
+; (onnx:live-sessions) 返回尚未释放的 ORT 会话数，供测试确认 close / GC。
+
+(require "std/bytes" all:)
+(require "std/ffi" all:)
+(require "std/list" all:)
+(require "std/string" all:)
+
+(export onnx:load onnx:close onnx:inputs onnx:outputs onnx:run
+        onnx:load-vocab onnx:encode onnx:close-vocab
+        onnx:make-embedder onnx:embed onnx:embed-batch onnx:close-embedder
+        onnx:live-sessions)
+
+(define ext #f)
+
+(define ext-names
+  (list "load" "close" "inputs" "outputs" "run"
+        "vocab_load" "vocab_close" "encode"
+        "embedder_new" "embed" "embed_batch" "embedder_close" "live"))
+
+(define (err-text e)
+  (try (begin (display e) "aura-onnx: 失败")
+       (catch (x) (if (string? x) x "aura-onnx: 失败"))))
+
+(define (check v)
+  (if (error? v) (error (err-text v)) v))
+
+(define (default-ext)
+  (let ((p (getenv "AURA_ONNX_EXT")))
+    (if (and (string? p) (> (string-length p) 0))
+        p
+        "native/libaura_onnx_ext.so")))
+
+(define (native)
+  (unless ext
+    (let ((img (ext:load (default-ext) "aura-onnx")))
+      (when (error? img) (error (string-append "aura-onnx: 无法加载原生库: " (err-text img))))
+      (set! ext (map (lambda (n) (cons n (ext:func img n))) ext-names))))
+  ext)
+
+(define (fn name)
+  (unless ext (native))
+  (let ((cell (assoc name ext)))
+    (if (not cell) (error (string-append "aura-onnx: 缺少原语 " name))
+        (let ((f (cdr cell)))
+          (if (error? f) (error (err-text f)) f)))))
+
+(define (key-string k)
+  (cond ((string? k) k)
+        ((symbol? k) (symbol->string k))
+        (else (error "aura-onnx: 选项名必须是字符串或符号"))))
+
+(define (opts-each opts proc)
+  (cond ((or (not opts) (null? opts)) #f)
+        ((hash? opts)
+         (let ((ks (hash-keys opts)))
+           (if (pair? ks)
+               (for-each (lambda (k) (proc k (hash-ref opts k))) ks)
+               #f)))
+        ((pair? opts)
+         (for-each (lambda (kv)
+                     (if (not (pair? kv))
+                         (error "aura-onnx: 选项必须是哈希表或关联列表")
+                         (proc (car kv) (cdr kv))))
+                   opts))
+        (else (error "aura-onnx: 选项必须是哈希表或关联列表"))))
+
+(define (opts-get opts key default)
+  (let ((found default))
+    (opts-each opts (lambda (k v)
+                      (when (string=? (key-string k) key)
+                        (set! found v))))
+    found))
+
+(define (opts-allow opts allowed)
+  (opts-each opts (lambda (k v)
+                    (unless (member? (key-string k) allowed)
+                      (error (string-append "aura-onnx: 未知选项 " (key-string k)))))))
+
+(define (opts-line key value)
+  (string-append key "=" value "\n"))
+
+(define (int-text key value)
+  (if (integer? value)
+      (number->string value)
+      (error (string-append "aura-onnx: " key " 必须是整数"))))
+
+(define (bool-text key value)
+  (cond ((eq? value #t) "1")
+        ((eq? value #f) "0")
+        (else (error (string-append "aura-onnx: " key " 必须是布尔值")))))
+
+(define load-keys (list "intra_threads" "inter_threads" "graph_opt"))
+(define embed-keys (list "model" "vocab" "max_length" "pooling" "normalize"
+                         "intra_threads" "inter_threads" "graph_opt"))
+
+(define (load-text opts)
+  (opts-allow opts load-keys)
+  (let ((intra (opts-get opts "intra_threads" #f))
+        (inter (opts-get opts "inter_threads" #f))
+        (graph (opts-get opts "graph_opt" #f))
+        (parts '()))
+    (when intra (set! parts (cons (opts-line "intra_threads" (int-text "intra_threads" intra)) parts)))
+    (when inter (set! parts (cons (opts-line "inter_threads" (int-text "inter_threads" inter)) parts)))
+    (when graph
+      (if (string? graph)
+          (set! parts (cons (opts-line "graph_opt" graph) parts))
+          (error "aura-onnx: graph_opt 必须是字符串")))
+    (if (null? parts) "" (apply string-append (reverse parts)))))
+
+(define (need-string opts key)
+  (let ((v (opts-get opts key #f)))
+    (if (and (string? v) (> (string-length v) 0))
+        v
+        (error (string-append "aura-onnx: 缺少选项 " key)))))
+
+(define (embedder-text opts)
+  (opts-allow opts embed-keys)
+  (let ((model (need-string opts "model"))
+        (vocab (need-string opts "vocab"))
+        (max-length (opts-get opts "max_length" 512))
+        (pooling (opts-get opts "pooling" "cls"))
+        (normalize (opts-get opts "normalize" #t))
+        (intra (opts-get opts "intra_threads" #f))
+        (inter (opts-get opts "inter_threads" #f))
+        (graph (opts-get opts "graph_opt" #f)))
+    (if (not (integer? max-length)) (error "aura-onnx: max_length 必须是整数"))
+    (if (not (string? pooling)) (error "aura-onnx: pooling 必须是字符串"))
+    (let ((parts (list (opts-line "model" model)
+                       (opts-line "vocab" vocab)
+                       (opts-line "max_length" (number->string max-length))
+                       (opts-line "pooling" pooling)
+                       (opts-line "normalize" (bool-text "normalize" normalize)))))
+      (when intra (set! parts (cons (opts-line "intra_threads" (int-text "intra_threads" intra)) parts)))
+      (when inter (set! parts (cons (opts-line "inter_threads" (int-text "inter_threads" inter)) parts)))
+      (when graph
+        (if (string? graph)
+            (set! parts (cons (opts-line "graph_opt" graph) parts))
+            (error "aura-onnx: graph_opt 必须是字符串")))
+      (apply string-append parts))))
+
+(define (onnx:load path . rest)
+  (if (not (string? path)) (error "aura-onnx: 模型路径必须是字符串"))
+  ; 选项检查失败时 load-text 返回错误值。先接住再传给原生函数：
+  ; ext:func 不会传播参数位置上的错误值（aura#5903），否则真正的
+  ; 校验信息会被原生函数的「需要字符串」盖掉。
+  (let ((opt (load-text (if (pair? rest) (car rest) #f))))
+    (if (error? opt) opt
+        (check ((fn "load") path opt)))))
+
+(define (onnx:close sess)
+  (check ((fn "close") sess))
+  #t)
+
+(define (meta-row row)
+  (hash "name" (vector-ref row 0)
+        "dtype" (vector-ref row 1)
+        "shape" (vector-ref row 2)))
+
+(define (onnx:inputs sess)
+  (map meta-row (check ((fn "inputs") sess))))
+
+(define (onnx:outputs sess)
+  (map meta-row (check ((fn "outputs") sess))))
+
+(define (as-vector data)
+  (cond ((vector? data) data)
+        ((or (null? data) (pair? data)) (list->vector data))
+        (else #f)))
+
+(define (shape-product shape)
+  (let loop ((i 0) (p 1))
+    (if (>= i (vector-length shape))
+        p
+        (let ((d (vector-ref shape i)))
+          (if (or (not (integer? d)) (< d 1))
+              (error "aura-onnx: 形状维度必须是正整数")
+              (loop (+ i 1) (* p d)))))))
+
+(define (pack-numbers data dtype)
+  (let ((v (as-vector data)))
+    (if (not v)
+        (error "aura-onnx: 张量数据必须是向量、列表或字节串")
+        (let* ((n (vector-length v))
+               (f32 (string=? dtype "f32"))
+               (b (make-bytes (* n (if f32 4 8)) 0)))
+          (let loop ((i 0))
+            (if (>= i n)
+                b
+                (begin
+                  (if f32
+                      (bytes-set! b (* i 4) (exact->inexact (vector-ref v i)) 'f32le)
+                      (let ((x (vector-ref v i)))
+                        (if (not (integer? x))
+                            (error "aura-onnx: int64 张量的元素必须是整数")
+                            (bytes-set! b (* i 8) x 'i64le))))
+                  (loop (+ i 1)))))))))
+
+(define (norm-dtype d)
+  (cond ((not (string? d)) (error "aura-onnx: dtype 必须是字符串"))
+        ((or (string=? d "i64") (string=? d "int64")) "i64")
+        ((or (string=? d "f32") (string=? d "float32") (string=? d "float")) "f32")
+        (else (error (string-append "aura-onnx: 不支持的数据类型 " d)))))
+
+(define (feed-get f key)
+  (cond ((hash? f) (hash-ref f key #f))
+        ((and (pair? f) (pair? (cdr f)) (pair? (cddr f)) (pair? (cdddr f)))
+         (cond ((string=? key "name") (car f))
+               ((string=? key "dtype") (cadr f))
+               ((string=? key "shape") (caddr f))
+               ((string=? key "data") (cadddr f))
+               (else #f)))
+        (else (error "aura-onnx: 每个输入必须是哈希表或 (name dtype shape data)"))))
+
+(define (feed-line name dtype shape offset count)
+  (let loop ((i 0) (s (string-append name " " dtype " " (number->string (vector-length shape)))))
+    (if (>= i (vector-length shape))
+        (string-append s " " (number->string offset) " " (number->string count) "\n")
+        (loop (+ i 1) (string-append s " " (number->string (vector-ref shape i)))))))
+
+(define (concat-bytes parts)
+  (if (null? parts) (make-bytes 0) (apply bytes-append (reverse parts))))
+
+(define (pack-feeds feeds)
+  (let ((i64-parts '()) (f32-parts '()) (off-i 0) (off-f 0) (lines '()))
+    (for-each
+     (lambda (f)
+       (let* ((name (feed-get f "name"))
+              (dtype (norm-dtype (feed-get f "dtype")))
+              (shape (as-vector (feed-get f "shape")))
+              (data (feed-get f "data")))
+         (if (or (not (string? name)) (= (string-length name) 0))
+             (error "aura-onnx: 输入名无效"))
+         (if (>= (string-find name " ") 0)
+             (error "aura-onnx: 输入名无效"))
+         (if (not shape) (error "aura-onnx: shape 必须是向量或列表"))
+         (let* ((count (shape-product shape))
+                (blob (if (bytes? data) data (pack-numbers data dtype)))
+                (width (if (string=? dtype "f32") 4 8))
+                (nelem (quotient (bytes-length blob) width)))
+           (if (not (= (remainder (bytes-length blob) width) 0))
+               (error "aura-onnx: 字节串长度与数据类型不符"))
+           (if (not (= nelem count))
+               (error "aura-onnx: 输入形状与数据长度不一致"))
+           (if (string=? dtype "f32")
+               (begin
+                 (set! lines (cons (feed-line name dtype shape off-f count) lines))
+                 (set! f32-parts (cons blob f32-parts))
+                 (set! off-f (+ off-f count)))
+               (begin
+                 (set! lines (cons (feed-line name dtype shape off-i count) lines))
+                 (set! i64-parts (cons blob i64-parts))
+                 (set! off-i (+ off-i count)))))))
+     feeds)
+    (list (if (null? lines) "" (apply string-append (reverse lines)))
+          (concat-bytes i64-parts)
+          (concat-bytes f32-parts))))
+
+(define (out-row row)
+  (hash "name" (vector-ref row 0)
+        "dtype" "f32"
+        "shape" (vector-ref row 1)
+        "data" (vector-ref row 2)))
+
+(define (onnx:run sess feeds)
+  (if (not (or (null? feeds) (pair? feeds)))
+      (error "aura-onnx: feeds 必须是列表"))
+  (if (null? feeds) (error "aura-onnx: 没有输入"))
+  (let ((packed (pack-feeds feeds)))
+    (map out-row (check ((fn "run") sess (car packed) (cadr packed) (caddr packed))))))
+
+(define (onnx:load-vocab path)
+  (if (not (string? path)) (error "aura-onnx: 词表路径必须是字符串"))
+  (check ((fn "vocab_load") path)))
+
+(define (onnx:close-vocab vocab)
+  (check ((fn "vocab_close") vocab))
+  #t)
+
+(define (onnx:encode vocab text max-length)
+  (if (not (string? text)) (error "aura-onnx: 文本必须是字符串"))
+  (if (not (integer? max-length)) (error "aura-onnx: max_length 必须是整数"))
+  (let ((row (check ((fn "encode") vocab text max-length))))
+    (hash "input_ids" (vector-ref row 0)
+          "attention_mask" (vector-ref row 1)
+          "token_type_ids" (vector-ref row 2))))
+
+(define (onnx:make-embedder opts)
+  ; 同 onnx:load：错误值不能直接放进 ext:func 的参数（aura#5903）。
+  (let ((text (embedder-text opts)))
+    (if (error? text) text
+        (check ((fn "embedder_new") text)))))
+
+(define (onnx:embed emb text)
+  (if (not (string? text)) (error "aura-onnx: 文本必须是字符串"))
+  (check ((fn "embed") emb text)))
+
+(define (texts->blob texts)
+  (let loop ((xs texts) (parts '()))
+    (if (null? xs)
+        (concat-bytes parts)
+        (let* ((s (car xs))
+               (b (if (string? s) (string->bytes s) (error "aura-onnx: 文本必须是字符串")))
+               (n (bytes-length b))
+               (hdr (make-bytes 4 0)))
+          (bytes-set! hdr 0 n 'u32le)
+          (loop (cdr xs) (cons b (cons hdr parts)))))))
+
+(define (onnx:embed-batch emb texts)
+  (if (not (or (null? texts) (pair? texts)))
+      (error "aura-onnx: 文本列表必须是列表"))
+  (check ((fn "embed_batch") emb (texts->blob texts))))
+
+(define (onnx:close-embedder emb)
+  (check ((fn "embedder_close") emb))
+  #t)
+
+(define (onnx:live-sessions)
+  (check ((fn "live"))))
