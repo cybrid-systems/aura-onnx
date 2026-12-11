@@ -7,7 +7,7 @@ name = "aura-onnx"
 version = "0.1.0"
 aura = ">=0.3.9"
 license = "Apache-2.0"
-capabilities = ["ffi"]
+capabilities = ["ffi", "io-read"]
 exports = ["aura-onnx/lib/onnx"]
 
 # 动态链接 libonnxruntime（native/build.sh）。应用须在自己的 aura.toml 写

@@ -44,6 +44,21 @@
 (define scale "tests/fixtures/scale.onnx")
 (define vocab-path "tests/fixtures/vocab.txt")
 
+; ── 原生库查找（Issue #2） ───────────────────────────────────────────
+(define (candidate-count c name)
+  (let loop ((xs c) (n 0))
+    (if (null? xs) n
+        (loop (cdr xs) (if (string=? (car xs) name) (+ n 1) n)))))
+(check "原生库路径是 libaura_onnx_ext.so"
+       (let ((p (onnx:ext-path)))
+         (and (string? p) (>= (string-find p "libaura_onnx_ext.so") 0))))
+(check "候选最后回退到工作目录 native/"
+       (let ((c (onnx:ext-candidates)))
+         (and (pair? c)
+              (string=? (list-ref c (- (length c) 1))
+                        "native/libaura_onnx_ext.so")
+              (= (candidate-count c "native/libaura_onnx_ext.so") 1))))
+
 ; ── WordPiece：中文、英文、标点、OOV、截断、##、大小写 ──────────────
 (define vocab (onnx:load-vocab vocab-path))
 

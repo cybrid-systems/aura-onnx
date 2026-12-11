@@ -46,3 +46,4 @@ jobs:
         run: |
           native/build.sh
           aura test
+          bash tests/onnx_lookup_test.sh

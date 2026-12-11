@@ -2,7 +2,9 @@
 ;
 ;   (require "aura-onnx/lib/onnx" all:)
 ;
-; 原生库默认是 native/libaura_onnx_ext.so，也可用 AURA_ONNX_EXT 覆盖。
+; 原生库默认先找包目录的 native/libaura_onnx_ext.so，再找 vendored 的
+; <pkg>.native/<target>.d/，最后回退到进程工作目录的 native/；也可用
+; AURA_ONNX_EXT 覆盖。查找顺序与 vendor/aura.lock 的说明见 README。
 ; 加载需要 ffi，并且应用 aura.toml 里有 [allow-native] aura-onnx = true。
 ;
 ; 会话
@@ -37,15 +39,17 @@
 
 (require "std/bytes" all:)
 (require "std/ffi" all:)
+(require "std/io" all:)
 (require "std/list" all:)
 (require "std/string" all:)
 
 (export onnx:load onnx:close onnx:inputs onnx:outputs onnx:run
         onnx:load-vocab onnx:encode onnx:close-vocab
         onnx:make-embedder onnx:embed onnx:embed-batch onnx:close-embedder
-        onnx:live-sessions)
+        onnx:live-sessions onnx:ext-path onnx:ext-candidates)
 
 (define ext #f)
+(define ext-loaded-path #f)
 
 (define ext-names
   (list "load" "close" "inputs" "outputs" "run"
@@ -59,18 +63,122 @@
 (define (check v)
   (if (error? v) (error (err-text v)) v))
 
-(define (default-ext)
-  (let ((p (getenv "AURA_ONNX_EXT")))
-    (if (and (string? p) (> (string-length p) 0))
-        p
-        "native/libaura_onnx_ext.so")))
+; ── 原生库查找（Issue #2） ─────────────────────────────────────────
+; 未设置 AURA_ONNX_EXT 时，先找包自己的 native/libaura_onnx_ext.so，最后才
+; 回退到进程工作目录的 native/。包目录的候选来自：应用根的 vendor/aura-onnx
+; 与 aura-onnx 路径、AURA_PATH 上的 aura-onnx/自身、~/.aura/pkg 缓存，以及
+; 这些目录旁的 <pkg>.native/<target>.d/（aura vendor 安装的签名制品）。
+; 找不到时错误列出全部尝试过的路径。
+
+(define ext-lib-name "libaura_onnx_ext.so")
+(define ext-targets (list "linux-arm64-gnu" "linux-x86_64-gnu" "linux-aarch64-gnu"))
+
+(define (env-text name)
+  (let ((v (getenv name)))
+    (if (and (string? v) (> (string-length v) 0)) v #f)))
+
+(define (dir-trim s)
+  (let ((n (string-length s)))
+    (if (and (> n 0) (= (string-ref s (- n 1)) 47)) (substring s 0 (- n 1)) s)))
+
+(define (path-under dir rel)
+  (if (or (not (string? dir)) (string=? dir ""))
+      #f
+      (string-append (dir-trim dir) "/" rel)))
+
+(define (add-candidate acc p)
+  (if (or (not (string? p)) (string=? p "") (member? p acc)) acc (cons p acc)))
+
+(define (cache-package-dirs)
+  (let ((home (env-text "HOME")))
+    (if (not home)
+        '()
+        (let ((base (path-under home ".aura/pkg/aura-onnx")))
+          (if (not base)
+              '()
+              (let ((entries (try (directory-list base) (catch (e) '()))))
+                (if (pair? entries)
+                    (filter (lambda (e) (string? e)) (map (lambda (e) (path-under base e)) entries))
+                    '())))))))
+
+(define (package-dirs)
+  (let ((acc '())
+        (proj (env-text "AURA_PKG_PROJECT"))
+        (path (env-text "AURA_PATH")))
+    (when proj
+      (set! acc (add-candidate acc (path-under proj "vendor/aura-onnx")))
+      (set! acc (add-candidate acc (path-under proj "aura-onnx")))
+      (set! acc (add-candidate acc proj)))
+    (when path
+      (for-each
+       (lambda (d)
+         (when (not (string=? d ""))
+           (set! acc (add-candidate acc (path-under d "aura-onnx")))
+           (set! acc (add-candidate acc d))))
+       (string-split path ":")))
+    (for-each (lambda (d) (set! acc (add-candidate acc d))) (cache-package-dirs))
+    (reverse acc)))
+
+(define (native-candidates)
+  (let ((acc '()))
+    (for-each
+     (lambda (d)
+       (set! acc (add-candidate acc (path-under d (string-append "native/" ext-lib-name))))
+       (for-each
+        (lambda (t)
+          (set! acc (add-candidate acc (string-append d ".native/" t ".d/" ext-lib-name))))
+        ext-targets))
+     (package-dirs))
+    (reverse (add-candidate acc (string-append "native/" ext-lib-name)))))
+
+(define (exists? p)
+  (eq? (try (file-exists? p) (catch (e) #f)) #t))
+
+(define (paths-text ps)
+  (let loop ((xs ps) (s ""))
+    (if (null? xs) s
+        (loop (cdr xs) (string-append s "  " (car xs) "\n")))))
+
+(define (missing-ext-error paths)
+  (string-append "aura-onnx: 无法加载原生库；已尝试（按顺序）:\n" (paths-text paths)))
+
+(define (load-ext)
+  (let ((explicit (env-text "AURA_ONNX_EXT")))
+    (if explicit
+        (if (not (exists? explicit))
+            (error (string-append "aura-onnx: AURA_ONNX_EXT 指定的原生库不存在: " explicit))
+            (let ((img (ext:load explicit "aura-onnx")))
+              (if (error? img)
+                  (error (string-append "aura-onnx: 无法加载原生库 " explicit ": " (err-text img)))
+                  (begin (set! ext-loaded-path explicit) img))))
+        (let* ((all (native-candidates))
+               (present (filter exists? all)))
+          (if (null? present)
+              (error (missing-ext-error all))
+              (let loop ((xs present) (tried '()) (last #f))
+                (if (null? xs)
+                    (error (string-append
+                            (missing-ext-error (reverse tried))
+                            (if last (string-append "错误: " (err-text last) "\n") "")))
+                    (let ((img (ext:load (car xs) "aura-onnx")))
+                      (if (error? img)
+                          (loop (cdr xs) (cons (car xs) tried) img)
+                          (begin (set! ext-loaded-path (car xs)) img))))))))))
 
 (define (native)
   (unless ext
-    (let ((img (ext:load (default-ext) "aura-onnx")))
-      (when (error? img) (error (string-append "aura-onnx: 无法加载原生库: " (err-text img))))
+    (let ((img (load-ext)))
       (set! ext (map (lambda (n) (cons n (ext:func img n))) ext-names))))
   ext)
+
+; Diagnostics: the resolved library and the ordered candidates (#2).
+(define (onnx:ext-path)
+  (unless ext-loaded-path
+    (native))
+  ext-loaded-path)
+
+(define (onnx:ext-candidates)
+  (native-candidates))
 
 (define (fn name)
   (unless ext (native))
