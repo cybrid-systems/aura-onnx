@@ -1,3 +1,5 @@
+ok   原生库路径是 libaura_onnx_ext.so
+ok   候选最后回退到工作目录 native/
 ok   中文单字 [CLS] 你 好 [SEP] 再补 [PAD]
 ok   中文 attention 只覆盖真实 token
 ok   单句 token_type_ids 全 0

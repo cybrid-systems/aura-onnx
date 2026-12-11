@@ -26,7 +26,36 @@ native/build.sh                             # 生成 native/libaura_onnx_ext.so
 aura test
 ```
 
-`AURA_ONNX_EXT` 可以改原生库的路径，默认是 `native/libaura_onnx_ext.so`。
+## 原生库查找顺序
+
+`AURA_ONNX_EXT` 一旦设置，就只加载它（不存在会直接报错，不会回退）。
+
+未设置时按下面的顺序找 `libaura_onnx_ext.so`，第一个存在的加载：
+
+1. 包目录旁的 `native/libaura_onnx_ext.so`。候选包目录依次是
+   `$AURA_PKG_PROJECT/vendor/aura-onnx`、`$AURA_PKG_PROJECT/aura-onnx`、
+   `$AURA_PKG_PROJECT` 自身、`AURA_PATH` 上的 `aura-onnx/` 与每个条目自身、
+   `~/.aura/pkg/aura-onnx/*` 缓存目录。
+2. 上述每个目录旁的 `<pkg>.native/<target>.d/libaura_onnx_ext.so`
+   （`aura vendor` 安装的签名制品；target 为 `linux-arm64-gnu` /
+   `linux-x86_64-gnu` / `linux-aarch64-gnu`）。
+3. 进程工作目录的 `native/libaura_onnx_ext.so`（兼容旧用法）。
+
+都找不到时，错误会按顺序列出尝试过的每个路径。
+
+### vendor 与 aura.lock
+
+`aura.lock` 的 tree-hash 按包的源码树计算。不要把 `native/build.sh` 的产物
+留在 `vendor/aura-onnx/` 里，否则 vendor 校验会把它当成多出来的源码文件而
+失败。两种正确做法：
+
+- 在包自己的 checkout 里构建，用 `AURA_ONNX_EXT=/path/to/libaura_onnx_ext.so`
+  指定；或
+- 把原生库作为 `[native]` 制品发布到 `aura.lock`，`aura vendor` 会把它装到
+  `vendor/aura-onnx.native/<target>.d/`，上面的第 2 条会自动找到。
+
+路径依赖（`path = "../aura-onnx"`）如果不在项目内，构建产物同样建议用
+`AURA_ONNX_EXT` 指定；或把包的父目录加进 `AURA_PATH`，让第 1 条能找到它。
 
 应用需要允许原生代码，并在运行时授予 `ffi`：
 
