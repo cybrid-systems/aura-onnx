@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -53,7 +54,9 @@ struct Header {
 
 struct Session {
     Header head{Kind::Session};
-    std::mutex mu;
+    // Run 之间可以并发（ORT 的 Run 对同一 session 是线程安全的）；只有 close/finalizer
+    // 需要独占，等所有在途 Run 结束再 ReleaseSession。
+    std::shared_mutex mu;
     OrtSession* session = nullptr;
     bool closed = false;
 };
@@ -1057,7 +1060,7 @@ std::vector<std::vector<float>> embed_texts(Embedder* emb, const std::vector<std
     const int64_t seq = emb->max_length;
     std::vector<Meta> inputs;
     {
-        std::lock_guard lock(emb->session.mu);
+        std::shared_lock lock(emb->session.mu);
         if (emb->session.session == nullptr)
             fail("嵌入器已关闭");
         inputs = read_meta(emb->session.session, false);
@@ -1092,7 +1095,7 @@ std::vector<std::vector<float>> embed_texts(Embedder* emb, const std::vector<std
     }
     std::vector<OutTensor> outs;
     {
-        std::lock_guard lock(emb->session.mu);
+        std::shared_lock lock(emb->session.mu);
         outs = run_locked(&emb->session, feeds, buffer, {});
     }
     const OutTensor& hidden = pick_hidden(outs);
@@ -1126,7 +1129,7 @@ int live_count() {
     std::lock_guard lock(s.mu);
     int n = 0;
     for (Session* session : s.sessions) {
-        std::lock_guard session_lock(session->mu);
+        std::shared_lock session_lock(session->mu);
         if (session->session != nullptr)
             ++n;
     }
@@ -1182,7 +1185,7 @@ aura_v inputs_impl(const aura_v* args, size_t nargs) {
     Session* session = session_arg(args[0], false);
     std::vector<Meta> metas;
     {
-        std::lock_guard lock(session->mu);
+        std::shared_lock lock(session->mu);
         if (session->session == nullptr)
             fail("会话已关闭");
         metas = read_meta(session->session, false);
@@ -1196,7 +1199,7 @@ aura_v outputs_impl(const aura_v* args, size_t nargs) {
     Session* session = session_arg(args[0], false);
     std::vector<Meta> metas;
     {
-        std::lock_guard lock(session->mu);
+        std::shared_lock lock(session->mu);
         if (session->session == nullptr)
             fail("会话已关闭");
         metas = read_meta(session->session, true);
@@ -1216,7 +1219,7 @@ aura_v run_impl(const aura_v* args, size_t nargs) {
     const std::vector<float> f32 = unpack_f32(f32_bytes);
     std::vector<OutTensor> outs;
     {
-        std::lock_guard lock(session->mu);
+        std::shared_lock lock(session->mu);
         outs = run_locked(session, feeds, i64, f32);
     }
     return outs_to_aura(outs);
