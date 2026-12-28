@@ -19,8 +19,10 @@
 #include <onnxruntime_c_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -92,6 +94,10 @@ struct State {
     const OrtApi* api = nullptr;
     OrtEnv* env = nullptr;
     OrtMemoryInfo* memory = nullptr;
+    OrtRunOptions* shrink_run_opts = nullptr;
+    uint64_t shrink_every = 64;
+    std::atomic<uint64_t> run_count{0};
+    bool env_arena_registered = false;
     std::vector<Session*> sessions;
     bool ready = false;
     bool stopped = false;
@@ -141,9 +147,68 @@ void ensure_runtime() {
         api->ReleaseEnv(env);
         fail("初始化失败: " + detail);
     }
+    // #5: Register a shared CPU BFC arena with linear growth (kSameAsRequested = 1)
+    // instead of ORT's default power-of-two doubling, unless overridden via env.
+    bool env_arena_registered = false;
+    {
+        int strategy = 1; // kSameAsRequested
+        if (const char* env_val = std::getenv("AURA_ONNX_ARENA_EXTEND_STRATEGY")) {
+            std::string_view sv(env_val);
+            if (sv == "off" || sv == "disable" || sv == "-1")
+                strategy = -1;
+            else if (sv == "0" || sv == "power2")
+                strategy = 0;
+            else if (sv == "1" || sv == "linear")
+                strategy = 1;
+        }
+        if (strategy == 0 || strategy == 1) {
+            const char* keys[1] = {"arena_extend_strategy"};
+            const size_t vals[1] = {static_cast<size_t>(strategy)};
+            OrtArenaCfg* arena_cfg = nullptr;
+            OrtStatus* cfg_st = api->CreateArenaCfgV2(keys, vals, 1, &arena_cfg);
+            if (cfg_st == nullptr && arena_cfg != nullptr) {
+                OrtStatus* reg_st = api->CreateAndRegisterAllocator(env, memory, arena_cfg);
+                api->ReleaseArenaCfg(arena_cfg);
+                if (reg_st == nullptr) {
+                    env_arena_registered = true;
+                } else {
+                    api->ReleaseStatus(reg_st);
+                }
+            } else if (cfg_st != nullptr) {
+                api->ReleaseStatus(cfg_st);
+            }
+        }
+    }
+    // #5: Periodic CPU arena shrinkage via RunOptions to reclaim spike allocations.
+    uint64_t shrink_every = 64;
+    if (const char* env_val = std::getenv("AURA_ONNX_ARENA_SHRINK_EVERY")) {
+        char* end = nullptr;
+        unsigned long long parsed = std::strtoull(env_val, &end, 10);
+        if (end != env_val && *end == '\0')
+            shrink_every = static_cast<uint64_t>(parsed);
+    }
+    OrtRunOptions* shrink_run_opts = nullptr;
+    if (shrink_every > 0) {
+        OrtStatus* ro_st = api->CreateRunOptions(&shrink_run_opts);
+        if (ro_st == nullptr && shrink_run_opts != nullptr) {
+            OrtStatus* ent_st = api->AddRunConfigEntry(
+                shrink_run_opts, "memory.enable_memory_arena_shrinkage", "cpu:0");
+            if (ent_st != nullptr) {
+                api->ReleaseStatus(ent_st);
+                api->ReleaseRunOptions(shrink_run_opts);
+                shrink_run_opts = nullptr;
+            }
+        } else if (ro_st != nullptr) {
+            api->ReleaseStatus(ro_st);
+            shrink_run_opts = nullptr;
+        }
+    }
     s.api = api;
     s.env = env;
     s.memory = memory;
+    s.shrink_run_opts = shrink_run_opts;
+    s.shrink_every = shrink_every;
+    s.env_arena_registered = env_arena_registered;
     s.ready = true;
     std::atexit([] {
         State& st = state();
@@ -156,6 +221,10 @@ void ensure_runtime() {
                 session->session = nullptr;
             }
             session->closed = true;
+        }
+        if (st.shrink_run_opts != nullptr) {
+            st.api->ReleaseRunOptions(st.shrink_run_opts);
+            st.shrink_run_opts = nullptr;
         }
         if (st.memory != nullptr) {
             st.api->ReleaseMemoryInfo(st.memory);
@@ -455,6 +524,9 @@ OrtSession* open_session(const std::string& path, const RunOpts& opts) {
         }
     } guard{api, options};
     check_status(api, api->SetSessionGraphOptimizationLevel(options, opts.opt), "模型加载失败: ");
+    if (s.env_arena_registered)
+        check_status(api, api->AddSessionConfigEntry(options, "session.use_env_allocators", "1"),
+                     "模型加载失败: ");
     if (opts.intra > 0)
         check_status(api, api->SetIntraOpNumThreads(options, opts.intra), "模型加载失败: ");
     if (opts.inter > 1) {
@@ -645,8 +717,15 @@ std::vector<OutTensor> run_locked(Session* session, const std::vector<Feed>& fee
     inputs.reserve(owned.size());
     for (OrtValue* value : owned)
         inputs.push_back(value);
+    State& st = state();
+    const OrtRunOptions* run_opts = nullptr;
+    if (st.shrink_run_opts != nullptr && st.shrink_every > 0) {
+        const uint64_t n = st.run_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n % st.shrink_every == 0)
+            run_opts = st.shrink_run_opts;
+    }
     check_status(api,
-                 api->Run(session->session, nullptr, input_names.data(), inputs.data(), inputs.size(),
+                 api->Run(session->session, run_opts, input_names.data(), inputs.data(), inputs.size(),
                           output_names.data(), output_names.size(), outputs.data()),
                  "推理失败: ");
     for (OrtValue* value : outputs)
