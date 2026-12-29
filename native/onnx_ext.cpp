@@ -36,6 +36,12 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <chrono>
+#include <cstdio>
+#include <iomanip>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 // C++ gives a namespace-scope const internal linkage. The loader looks
 // these two symbols up with dlsym, so they have to be extern.
@@ -507,6 +513,330 @@ std::vector<Meta> read_meta(OrtSession* session, bool outputs) {
     return metas;
 }
 
+namespace ext_cache {
+
+bool env_flag_enabled(const char* name, bool default_val) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0')
+        return default_val;
+    std::string_view sv(v);
+    if (sv == "0" || sv == "false" || sv == "FALSE" || sv == "no" || sv == "off")
+        return false;
+    return true;
+}
+
+void try_add_session_config(const OrtApi* api, OrtSessionOptions* options, const char* key, const char* val) {
+    OrtStatus* st = api->AddSessionConfigEntry(options, key, val);
+    if (st != nullptr)
+        api->ReleaseStatus(st);
+}
+
+bool read_varint(const uint8_t* b, size_t end, size_t& pos, uint64_t& out) {
+    uint64_t v = 0;
+    unsigned shift = 0;
+    while (pos < end && shift < 64) {
+        uint8_t c = b[pos++];
+        v |= static_cast<uint64_t>(c & 0x7fu) << shift;
+        if ((c & 0x80u) == 0) {
+            out = v;
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+void append_varint(std::vector<uint8_t>& out, uint64_t v) {
+    do {
+        uint8_t byte = static_cast<uint8_t>(v & 0x7fu);
+        v >>= 7;
+        if (v != 0)
+            byte |= 0x80u;
+        out.push_back(byte);
+    } while (v != 0);
+}
+
+void append_tag_varint(std::vector<uint8_t>& out, uint32_t field_num, uint64_t val) {
+    append_varint(out, (static_cast<uint64_t>(field_num) << 3) | 0u);
+    append_varint(out, val);
+}
+
+void append_tag_bytes(std::vector<uint8_t>& out, uint32_t field_num, const uint8_t* data, size_t len) {
+    append_varint(out, (static_cast<uint64_t>(field_num) << 3) | 2u);
+    append_varint(out, len);
+    out.insert(out.end(), data, data + len);
+}
+
+void append_kv_entry(std::vector<uint8_t>& out, uint32_t field_num, std::string_view k, std::string_view v) {
+    std::vector<uint8_t> entry;
+    entry.reserve(k.size() + v.size() + 8);
+    append_tag_bytes(entry, 1, reinterpret_cast<const uint8_t*>(k.data()), k.size());
+    append_tag_bytes(entry, 2, reinterpret_cast<const uint8_t*>(v.data()), v.size());
+    append_tag_bytes(out, field_num, entry.data(), entry.size());
+}
+
+struct FieldSpan {
+    uint32_t num;
+    uint32_t wire;
+    uint64_t varint_val;
+    size_t val_start;
+    size_t val_end;
+    size_t field_start;
+    size_t field_end;
+};
+
+bool next_field(const uint8_t* b, size_t end, size_t& pos, FieldSpan& f) {
+    if (pos >= end)
+        return false;
+    f.field_start = pos;
+    uint64_t key = 0;
+    if (!read_varint(b, end, pos, key))
+        return false;
+    f.num = static_cast<uint32_t>(key >> 3);
+    f.wire = static_cast<uint32_t>(key & 7u);
+    f.varint_val = 0;
+    if (f.wire == 0) {
+        if (!read_varint(b, end, pos, f.varint_val))
+            return false;
+        f.val_start = pos;
+        f.val_end = pos;
+    } else if (f.wire == 1) {
+        if (end - pos < 8)
+            return false;
+        f.val_start = pos;
+        pos += 8;
+        f.val_end = pos;
+    } else if (f.wire == 2) {
+        uint64_t len = 0;
+        if (!read_varint(b, end, pos, len) || len > end - pos)
+            return false;
+        f.val_start = pos;
+        pos += static_cast<size_t>(len);
+        f.val_end = pos;
+    } else if (f.wire == 5) {
+        if (end - pos < 4)
+            return false;
+        f.val_start = pos;
+        pos += 4;
+        f.val_end = pos;
+    } else {
+        return false;
+    }
+    f.field_end = pos;
+    return true;
+}
+
+uint64_t fnv1a64(std::string_view sv) {
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : sv) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+std::filesystem::path resolve_cache_dir() {
+    if (const char* d = std::getenv("AURA_ONNX_CACHE_DIR"); d != nullptr && *d != '\0')
+        return std::filesystem::path(d);
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && *xdg != '\0')
+        return std::filesystem::path(xdg) / "aura-onnx";
+    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0')
+        return std::filesystem::path(home) / ".cache" / "aura-onnx";
+    return std::filesystem::temp_directory_path() / "aura-onnx";
+}
+
+// Rewrites a single-file .onnx (>= 1 MiB) into a cached (model.onnx, weights.bin)
+// external-data pair so ORT can mmap weights.bin read-only via MAP_SHARED
+// (session.use_external_initializer_file_buffers_directly=1).
+// Returns the original path on any fallback or if already externalized.
+std::string prepare_external_cache(const std::string& orig_path) {
+    constexpr uintmax_t kMinModelBytes = 1024ull * 1024ull;
+    constexpr size_t kMinTensorBytes = 4096;
+    constexpr size_t kPageAlign = 4096;
+
+    std::error_code ec;
+    auto canonical = std::filesystem::weakly_canonical(orig_path, ec);
+    if (ec)
+        canonical = std::filesystem::path(orig_path);
+    auto fsize = std::filesystem::file_size(canonical, ec);
+    if (ec || fsize < kMinModelBytes)
+        return orig_path;
+    auto mtime = std::filesystem::last_write_time(canonical, ec);
+    if (ec)
+        return orig_path;
+
+    auto mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(mtime.time_since_epoch()).count();
+    std::string key_input = canonical.string() + '\0' + std::to_string(fsize) + '\0' + std::to_string(mtime_ns);
+    std::ostringstream hex;
+    hex << std::hex << std::setfill('0') << std::setw(16) << fnv1a64(key_input);
+    const std::string key = hex.str();
+
+    std::filesystem::path cache_dir = resolve_cache_dir();
+    std::filesystem::create_directories(cache_dir, ec);
+    if (ec)
+        return orig_path;
+
+    const std::string weights_name = key + ".weights.bin";
+    const std::filesystem::path cached_onnx = cache_dir / (key + ".onnx");
+    const std::filesystem::path cached_weights = cache_dir / weights_name;
+
+    if (std::filesystem::is_regular_file(cached_onnx, ec) && !ec &&
+        std::filesystem::file_size(cached_onnx, ec) > 0 && !ec &&
+        std::filesystem::is_regular_file(cached_weights, ec) && !ec &&
+        std::filesystem::file_size(cached_weights, ec) > 0 && !ec) {
+        return cached_onnx.string();
+    }
+
+    std::ifstream in(canonical, std::ios::binary);
+    if (!in)
+        return orig_path;
+    std::vector<uint8_t> data(static_cast<size_t>(fsize));
+    if (!in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(fsize)))
+        return orig_path;
+    in.close();
+
+    const std::string pid_suffix = ".tmp." + std::to_string(
+#if defined(_WIN32)
+        0
+#else
+        static_cast<long>(::getpid())
+#endif
+    );
+    const std::filesystem::path tmp_weights = cache_dir / (weights_name + pid_suffix);
+    const std::filesystem::path tmp_onnx = cache_dir / (key + ".onnx" + pid_suffix);
+
+    std::ofstream wout(tmp_weights, std::ios::binary | std::ios::trunc);
+    if (!wout)
+        return orig_path;
+
+    uint64_t weights_off = 0;
+    size_t externalized = 0;
+    bool already_external = false;
+    bool parse_ok = true;
+    static constexpr uint8_t kZeros[kPageAlign] = {};
+
+    auto rewrite_tensor = [&](size_t s, size_t e, std::vector<uint8_t>& tout) -> bool {
+        size_t pos = s;
+        FieldSpan f{};
+        size_t raw_s = 0, raw_e = 0;
+        bool has_raw = false;
+        while (pos < e) {
+            if (!next_field(data.data(), e, pos, f))
+                return false;
+            if (f.num == 14 && f.wire == 0 && f.varint_val == 1) {
+                already_external = true;
+                return false;
+            }
+            if (f.num == 9 && f.wire == 2) {
+                raw_s = f.val_start;
+                raw_e = f.val_end;
+                has_raw = true;
+            } else if (f.num == 13 || f.num == 14) {
+                // stripped when externalizing
+            } else {
+                tout.insert(tout.end(), data.data() + f.field_start, data.data() + f.field_end);
+            }
+        }
+        if (has_raw) {
+            const size_t raw_len = raw_e - raw_s;
+            if (raw_len >= kMinTensorBytes) {
+                if (size_t rem = static_cast<size_t>(weights_off & (kPageAlign - 1)); rem != 0) {
+                    size_t pad = kPageAlign - rem;
+                    wout.write(reinterpret_cast<const char*>(kZeros), static_cast<std::streamsize>(pad));
+                    weights_off += pad;
+                }
+                const uint64_t off = weights_off;
+                wout.write(reinterpret_cast<const char*>(data.data() + raw_s), static_cast<std::streamsize>(raw_len));
+                if (!wout)
+                    return false;
+                weights_off += raw_len;
+                append_kv_entry(tout, 13, "location", weights_name);
+                append_kv_entry(tout, 13, "offset", std::to_string(off));
+                append_kv_entry(tout, 13, "length", std::to_string(raw_len));
+                append_tag_varint(tout, 14, 1); // TensorProto::EXTERNAL
+                ++externalized;
+            } else {
+                append_tag_bytes(tout, 9, data.data() + raw_s, raw_len);
+            }
+        }
+        return true;
+    };
+
+    std::vector<uint8_t> model_out;
+    model_out.reserve(256 * 1024);
+    size_t pos = 0;
+    FieldSpan mf{};
+    while (pos < data.size()) {
+        if (!next_field(data.data(), data.size(), pos, mf)) {
+            parse_ok = false;
+            break;
+        }
+        if (mf.num == 7 && mf.wire == 2) {
+            std::vector<uint8_t> graph_out;
+            graph_out.reserve(256 * 1024);
+            size_t gpos = mf.val_start;
+            FieldSpan gf{};
+            while (gpos < mf.val_end) {
+                if (!next_field(data.data(), mf.val_end, gpos, gf)) {
+                    parse_ok = false;
+                    break;
+                }
+                if (gf.num == 5 && gf.wire == 2) {
+                    std::vector<uint8_t> tout;
+                    if (!rewrite_tensor(gf.val_start, gf.val_end, tout)) {
+                        parse_ok = false;
+                        break;
+                    }
+                    append_tag_bytes(graph_out, 5, tout.data(), tout.size());
+                } else {
+                    graph_out.insert(graph_out.end(), data.data() + gf.field_start, data.data() + gf.field_end);
+                }
+            }
+            if (!parse_ok)
+                break;
+            append_tag_bytes(model_out, 7, graph_out.data(), graph_out.size());
+        } else {
+            model_out.insert(model_out.end(), data.data() + mf.field_start, data.data() + mf.field_end);
+        }
+    }
+
+    wout.close();
+    if (!parse_ok || already_external || externalized == 0 || !wout) {
+        std::filesystem::remove(tmp_weights, ec);
+        return orig_path;
+    }
+
+    std::ofstream mout(tmp_onnx, std::ios::binary | std::ios::trunc);
+    if (!mout || !mout.write(reinterpret_cast<const char*>(model_out.data()),
+                             static_cast<std::streamsize>(model_out.size()))) {
+        mout.close();
+        std::filesystem::remove(tmp_weights, ec);
+        std::filesystem::remove(tmp_onnx, ec);
+        return orig_path;
+    }
+    mout.close();
+
+    // Publish weights first, then .onnx so presence of .onnx guarantees both exist.
+    std::filesystem::rename(tmp_weights, cached_weights, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_weights, ec);
+        std::filesystem::remove(tmp_onnx, ec);
+        if (std::filesystem::is_regular_file(cached_onnx, ec) && !ec)
+            return cached_onnx.string();
+        return orig_path;
+    }
+    std::filesystem::rename(tmp_onnx, cached_onnx, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_onnx, ec);
+        if (std::filesystem::is_regular_file(cached_onnx, ec) && !ec)
+            return cached_onnx.string();
+        return orig_path;
+    }
+    return cached_onnx.string();
+}
+
+} // namespace ext_cache
+
 OrtSession* open_session(const std::string& path, const RunOpts& opts) {
     if (!std::filesystem::is_regular_file(path))
         fail("找不到文件 " + path);
@@ -537,8 +867,17 @@ OrtSession* open_session(const std::string& path, const RunOpts& opts) {
         if (opts.inter == 1)
             check_status(api, api->SetInterOpNumThreads(options, 1), "模型加载失败: ");
     }
+    const bool direct_mmap = ext_cache::env_flag_enabled("AURA_ONNX_DIRECT_MMAP", true);
+    if (direct_mmap) {
+        ext_cache::try_add_session_config(api, options, "session.use_external_initializer_file_buffers_directly", "1");
+    }
+    ext_cache::try_add_session_config(api, options, "session.set_denormal_as_zero", "1");
+    if (ext_cache::env_flag_enabled("AURA_ONNX_DISABLE_PREPACKING", false)) {
+        ext_cache::try_add_session_config(api, options, "session.disable_prepacking", "1");
+    }
+    std::string load_path = direct_mmap ? ext_cache::prepare_external_cache(path) : path;
     OrtSession* session = nullptr;
-    check_status(api, api->CreateSession(s.env, path.c_str(), options, &session), "模型加载失败: ");
+    check_status(api, api->CreateSession(s.env, load_path.c_str(), options, &session), "模型加载失败: ");
     return session;
 }
 
